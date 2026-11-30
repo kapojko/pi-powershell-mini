@@ -3,7 +3,8 @@
 Minimal PowerShell ergonomics for the [pi coding agent](https://pi.dev) on Windows. Four fixes for the built-in `powershell` tool — no tool replacement, no runtime dependencies.
 
 ```
-session_start  swap bash → powershell, probe pwsh 7 + Microsoft.Coreutils (cached 24 h)
+session_start  swap bash → powershell, probe pwsh 7 + Microsoft.Coreutils (cached 24 h),
+               show the "🟦 pwsh" footer status while all of that is good
 tool_call      English messages, no ANSI, default timeout when the model omits one
 tool_result    strip escapes, fix line numbers, optional compaction, timeout note, parse rescue
 
@@ -44,6 +45,21 @@ Command timed out after 120 seconds (default timeout applied — none was passed
 ```
 
 Injected only when `timeout` is absent, remembered per call id so the wording stays truthful (an explicit `timeout: 120` is never annotated). `0` disables injection.
+
+## Footer status
+
+When everything is in place — Windows, the `powershell` tool actually active, pwsh ≥ 7, Microsoft.Coreutils found — the extension adds one footer status:
+
+```
+🟦 pwsh   ⚡–pps –tps   proxy   🛡️ guard
+```
+
+It is cleared (`setStatus(key, undefined)`) otherwise: a session whose active tool set has no `powershell` tool — an explicit `--tools` selection that omitted it — a prerequisite missing, or `preflightHours: 0` (no probe, no evidence). An ordinary `bash` tool is swapped for `powershell` first, so it does not suppress the status. `/psmini preflight` re-evaluates it immediately, so a fresh install flips it on without a restart.
+
+Two details are load-bearing:
+
+- **The position comes from the status key, not the load order.** `footer.js` renders extension statuses with `Array.from(map.entries()).sort(([a], [b]) => a.localeCompare(b))`, i.e. alphabetically by the key passed to `setStatus`. `a-pwsh` is therefore guaranteed to sit before `pi-permission-system`, `pps-tps`, `z-proxy` and `zz-guard`. A future extension keyed with a digit or a punctuation prefix would sort ahead of it.
+- **The glyph must be an RGI emoji.** pi measures a grapheme as 2 cells only when it matches `\p{RGI_Emoji}`; U+1F7E6 (🟦) qualifies. A bare text-presentation glyph (`⏱`, `🛡`) is measured as 1 cell while the terminal draws 2, and the text after it is drawn on top of the glyph.
 
 ## Config
 
@@ -86,10 +102,14 @@ Example:
 ### Preflight cache
 
 ```json
-{ "preflight": { "at": 1730000000000, "shell": "C:\\…\\pwsh.exe", "major": 7, "coreutils": "C:\\…\\coreutils\\bin\\ls.exe" } }
+{ "preflight": { "v": 2, "at": 1730000000000, "shell": "C:\\…\\pwsh.exe", "major": 7, "coreutils": "C:\\…\\coreutils\\bin\\ls.exe" } }
 ```
 
-Written at session start when missing or older than `preflightHours`. `/psmini preflight` re-runs it on demand; the probe costs ~235 ms.
+Written at session start when missing or older than `preflightHours`. `/psmini preflight` re-runs it on demand; the probe costs ~0.5 s.
+
+`coreutils` records whatever proved the install, not a canonical path: the `ls.exe` from a coreutils directory that is on `PATH` (both `ls.exe` and `grep.exe` must resolve there, and their path must contain `coreutils`, so a stray MSYS/git `ls.exe` does not count), or, failing that, the `InstallLocation` of the first uninstall-registry entry whose `DisplayName` matches `*coreutils*` under `HKLM`, `HKLM\WOW6432Node` or `HKCU`. The registry leg is instant and fixes the false "not found" the PATH-only probe produced for an install whose `bin` was not on `PATH`. `winget list --id Microsoft.Coreutils` is deliberately not used: measured ~4.8 s where the registry answers in ~0 ms, and it also fails whenever winget itself is unhappy.
+
+`v` is the probe-shape version. A cache without it — written before the registry leg existed — is treated as stale and re-probed once, so a schema change never leaves a wrong verdict in place for 24 h.
 
 ## Install
 

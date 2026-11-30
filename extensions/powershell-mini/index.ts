@@ -6,7 +6,8 @@
  *   session_start — swap `bash` for the built-in `powershell` tool (unless the
  *                   user explicitly picked tools), then probe the machine for
  *                   PowerShell 7 and Microsoft.Coreutils and warn with a winget
- *                   hint when either is missing. Result cached for 24 h.
+ *                   hint when either is missing. Result cached for 24 h. When
+ *                   everything is in place, add the `🟦 pwsh` footer status.
  *   tool_call     — prepend a one-line preamble (English messages, no ANSI) and
  *                   apply the configured default timeout when the model omits
  *                   one, remembering that the value was injected.
@@ -33,16 +34,29 @@ const CONFIG_PATH = join(AGENT_DIR, "powershell-mini.json");
 const PI_PREAMBLE_LINES = 1;
 const PROBE_TIMEOUT_MS = 20_000;
 const STATUS_NOTE = "Command timed out after";
+/**
+ * Footer status. The footer sorts extension statuses by KEY (localeCompare), not
+ * by the order extensions set them, so the key is what puts this first:
+ * "a-pwsh" < "pi-permission-system" < "pps-tps" < "z-proxy" < "zz-guard".
+ * The glyph (U+1F7E6) is RGI_Emoji, so pi measures it as 2 cells and the
+ * terminal draws 2 — see the FE0F notes in pi-pps-tps-mini / pi-guard-mini.
+ */
+const STATUS_KEY = "a-pwsh";
+const STATUS_TEXT = "🟦 pwsh";
+/** Bumped when the probe's output shape changes; older caches are re-probed once. */
+const PREFLIGHT_VERSION = 2;
 
 type Format = "clean" | "compact" | "native";
 
 // ── Config ──────────────────────────────────────────────────────────────
 interface Preflight {
+	/** probe-shape version; a cache without it predates a probe change */
+	v?: number;
 	/** epoch ms of the probe */
 	at: number;
 	shell: string;
 	major: number;
-	/** path to ls.exe when coreutils was found, null otherwise */
+	/** what proved coreutils is installed (ls.exe, else the registry InstallLocation), null if missing */
 	coreutils: string | null;
 }
 
@@ -275,12 +289,34 @@ async function preflightNow(culture: string): Promise<Preflight> {
 	const { shell, args } = getPowerShellConfig();
 	const probe = [
 		preambleLine(culture),
-		'"$($PSVersionTable.PSVersion.Major)|$((Get-Command ls.exe -ErrorAction Ignore).Source)|$((Get-Command grep.exe -ErrorAction Ignore).Source)"',
+		// Registry first: instant, and it still finds an install whose bin/ is not on
+		// PATH (where Get-Command would report a false "missing"). PATH second.
+		"$k = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'",
+		"$r = (Get-ItemProperty $k -ErrorAction Ignore | Where-Object { $_.DisplayName -like '*coreutils*' } | Select-Object -First 1).InstallLocation",
+		'"$($PSVersionTable.PSVersion.Major)|$((Get-Command ls.exe -ErrorAction Ignore).Source)|$((Get-Command grep.exe -ErrorAction Ignore).Source)|$r"',
 	].join("\n");
 	const { out } = await runCommand(shell, [...args, probe], PROBE_TIMEOUT_MS);
-	const [major, ls, grep] = out.trim().split("|");
-	const coreutils = [ls, grep].every((path) => !!path && path.toLowerCase().includes("coreutils"));
-	return { at: Date.now(), shell, major: Number(major) || 0, coreutils: coreutils ? ls! : null };
+	const [major, ls, grep, registry] = out.trim().split("|");
+	// Both ls.exe and grep.exe must come from a coreutils directory: a stray ls.exe
+	// (git, MSYS) is not the package we want the model to reach for.
+	const onPath = [ls, grep].every((path) => !!path && path.toLowerCase().includes("coreutils")) ? ls! : null;
+	return {
+		v: PREFLIGHT_VERSION,
+		at: Date.now(),
+		shell,
+		major: Number(major) || 0,
+		coreutils: onPath ?? (registry?.trim() || null),
+	};
+}
+
+/**
+ * Footer text for "good mode": Windows, the powershell tool actually active, and
+ * both prerequisites present. Anything else shows nothing at all.
+ */
+function statusTextFor(preflight: Preflight | undefined, activeTools: readonly string[]): string | undefined {
+	if (process.platform !== "win32" || !preflight) return undefined;
+	if (preflight.major < 7 || !preflight.coreutils) return undefined;
+	return activeTools.includes("powershell") ? STATUS_TEXT : undefined;
 }
 
 function problemsOf(preflight: Preflight): string[] {
@@ -324,11 +360,19 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		const hours = config.preflightHours ?? DEFAULTS.preflightHours;
-		if (hours <= 0) return;
+		if (hours <= 0) {
+			// No probe, no evidence: the status would be a guess, so keep it off.
+			ctx.ui.setStatus(STATUS_KEY, undefined);
+			return;
+		}
 		const cached = config.preflight;
-		const fresh = cached !== undefined && Date.now() - cached.at < hours * 3_600_000;
+		const fresh =
+			cached !== undefined &&
+			(cached.v ?? 0) >= PREFLIGHT_VERSION &&
+			Date.now() - cached.at < hours * 3_600_000;
 		const preflight = fresh ? cached : await preflightNow(cultureOf(config));
 		if (!fresh) await writeConfig({ preflight });
+		ctx.ui.setStatus(STATUS_KEY, statusTextFor(preflight, pi.getActiveTools()));
 		const problems = problemsOf(preflight);
 		if (problems.length > 0) ctx.ui.notify(`pi-powershell-mini: ${problems.join(" · ")}`, "warning");
 	});
@@ -466,6 +510,8 @@ export default function (pi: ExtensionAPI) {
 				case "preflight": {
 					const preflight = await preflightNow(cultureOf(config));
 					await writeConfig({ preflight });
+					// A re-probe can flip good mode either way, so refresh the footer too.
+					ctx.ui.setStatus(STATUS_KEY, statusTextFor(preflight, pi.getActiveTools()));
 					const problems = problemsOf(preflight);
 					ctx.ui.notify(
 						`pwsh ${preflight.major || "?"} at ${preflight.shell} · coreutils ${preflight.coreutils ? "ok" : "missing"}${problems.length > 0 ? `\n${problems.join("\n")}` : ""}`,
