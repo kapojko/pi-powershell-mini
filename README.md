@@ -1,20 +1,27 @@
 # pi-powershell-mini
 
-Minimal PowerShell ergonomics for the [pi coding agent](https://pi.dev) on Windows. Four fixes for the built-in `powershell` tool — no tool replacement, no runtime dependencies.
+Minimal PowerShell ergonomics for the [pi coding agent](https://pi.dev) on Windows. Four fixes for the built-in `powershell` tool plus a one-command quick terminal — no tool replacement, no runtime dependencies.
 
 ```
 session_start  swap bash → powershell, probe pwsh 7 + Microsoft.Coreutils (cached 24 h),
-               show the "🟦 pwsh" footer status while all of that is good
+               show the "🟦 pwsh" footer status while all of that is good,
+               warn when the pwsh 7 profile lacks the two tunings
 tool_call      English messages, no ANSI, default timeout when the model omits one
 tool_result    strip escapes, fix line numbers, optional compaction, timeout note, parse rescue
 
-/psmini                       status
-/psmini format clean|compact|native
-/psmini timeout 120|off       default timeout injection
-/psmini swap on|off           bash → powershell replacement
-/psmini culture en-US
+/psmini                       usage
+/psmini status                current settings and preflight
+/psmini term                  PowerShell pane at the session cwd  (shortcut: ctrl+alt+t)
+/psmini profile               profile paths + which tunings are present
+/psmini profile-fix           append the missing tunings to the profile
+/psmini format                pick clean | compact | native
+/psmini timeout               type a default timeout (0 = off)
+/psmini swap                  pick on | off
+/psmini culture               type a BCP-47 tag (e.g. en-US)
 /psmini preflight             re-probe pwsh 7 and coreutils now
 ```
+
+All subcommands are one token; anything that needs a value opens a selection list or input dialog instead of taking a typed second word (pi's argument completion replaces the whole argument text, so two-token subcommands autocomplete badly).
 
 ## Why
 
@@ -111,6 +118,40 @@ Written at session start when missing or older than `preflightHours`. `/psmini p
 
 `v` is the probe-shape version. A cache without it — written before the registry leg existed — is treated as stale and re-probed once, so a schema change never leaves a wrong verdict in place for 24 h.
 
+## Quick terminal
+
+`/psmini term` — or `ctrl+alt+t` — opens a real interactive PowerShell at the session's current directory, without touching pi's transcript, so long output, colours, completion and history stay in their own pane.
+
+| Where pi runs | What opens |
+|---|---|
+| Inside Windows Terminal (`WT_SESSION` set) | side-by-side split of the active tab: `wt.exe -w 0 split-pane -V -d <cwd> <resolved pwsh>` (`-V` = vertical divider, panes left/right) |
+| Anywhere else (conhost, VS Code terminal, mintty) | a new console window running the resolved pwsh at the same directory |
+
+The shell is the same one `getPowerShellConfig()` resolves for the tool, launched **without** `-NoProfile`/`-NonInteractive`, so the pane behaves like a normal shell (prompt, aliases, PSReadLine). Both paths are fired detached (`stdio: "ignore"`, `unref()`) — pi keeps no handle, waits for nothing, and needs no cleanup.
+
+**Closing the pane is Windows Terminal's own business**, not the extension's:
+
+- `exit` in the pane (WT closes a pane when its process ends) — the universal way, works in any shell;
+- `Ctrl+Shift+W` in the pane (WT's `closePane`), or the pane's ✕ button;
+- focus stays where WT puts it, i.e. on the new pane; `Alt+←` / `Alt+→` (or clicking) returns to pi.
+
+Note: `Ctrl+D` on an empty line exits in pwsh 7 + PSReadLine but prints `^D` in Windows PowerShell 5.1 or where PSReadLine is inactive — that is the shell, not the extension.
+
+## Profile check
+
+Two PS 7 annoyances live in the user's PowerShell profile, and their path is not predictable across machines (Documents may or may not be redirected to OneDrive), so the extension asks pwsh for it — `$PROFILE.CurrentUserAllHosts` and `$PROFILE` are always resolved by pwsh itself, whatever the redirection.
+
+| Tuning | Detected by | Appended block |
+|---|---|---|
+| folder tinting | a non-comment line assigning `$PSStyle.FileInfo.Directory` | `$PSStyle.FileInfo.Directory = $PSStyle.Foreground.Blue` |
+| Ctrl+D binding | a non-comment line with `Ctrl+d` and `DeleteCharOrExit` | `Set-PSReadLineKeyHandler -Chord Ctrl+d -Function DeleteCharOrExit` |
+
+- **Startup warning** — while any tuning is missing from the profile files that exist, one warning fires: `pi-powershell-mini: PowerShell profile is missing … → /psmini profile-fix`. Silent once both are present. The check reads the paths cached by the preflight probe (so `preflightHours: 0` turns it off too).
+- **`/psmini profile`** — prints both resolved paths (AllHosts and CurrentHost) with exists/missing, and each tuning's ok/missing. Paths are re-resolved live via pwsh, never guessed.
+- **`/psmini profile-fix`** — appends only the missing blocks (each with a one-line comment) to `$PROFILE.CurrentUserAllHosts` (the file that applies to every PowerShell host), creating the `PowerShell\` folder and the file if they do not exist. Existing lines are never rewritten, commented-out tunings do not count, and a second run is a no-op. It does not touch the CurrentHost file.
+
+Why Ctrl+D needs a binding at all: in PSReadLine's default **Windows** edit mode `Ctrl+d` is unbound, so it inserts the raw U+0004 character (the `^D` you see). `DeleteCharOrExit` is only bound to it in Emacs edit mode; the profile line restores the Unix behaviour (exit on an empty line, delete the char at the cursor otherwise).
+
 ## Install
 
 ```bash
@@ -122,6 +163,8 @@ Once installed, `"defaultTools": ["-bash", "+powershell"]` in `settings.json` is
 ## Limits
 
 - `!` / `!!` commands use Git Bash and are untouched.
+- `/psmini term` cannot tell which Windows Terminal window is running pi: `-w 0` targets the most recently used WT window, so with several WT windows open the pane may land in a different one. It also cannot track or close the pane afterwards — use `exit` / `Ctrl+Shift+W` there.
+- Profile detection is textual (non-comment lines of the two pwsh 7 profile files). A tuning that is dot-sourced from another file, set through a variable/loop, or living in a pwsh 5.1 profile is not recognised.
 - Wrong by design for commands that print their own `N |` blocks, and for output that pi truncated (a block cut in half loses its header, so the guard skips it).
 - Number correction assumes one injected preamble line; if pi ever changes its own prefix, `PI_PREAMBLE_LINES` needs updating.
 - Inert on non-Windows.

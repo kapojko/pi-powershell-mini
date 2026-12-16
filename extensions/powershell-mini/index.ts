@@ -16,16 +16,33 @@
  *                   annotate a timeout that the injected default caused, and
  *                   rescue parse errors (which pi otherwise reports as silence).
  *
- *   /psmini [format clean|compact|native] [timeout N|off] [swap on|off]
- *           [culture en-US] [preflight]        — status when called bare
+ *   /psmini <status|term|profile|profile-fix|format|timeout|swap|culture|preflight>
+ *                   — one-token subcommands; subcommands that need a value open a
+ *                     picker. Bare `/psmini` prints usage. `term` (and the
+ *                     ctrl+alt+t shortcut) splits a PowerShell pane next to pi
+ *                     in Windows Terminal at the session cwd, or opens a new
+ *                     console window there when pi is not inside WT. The pane
+ *                     is fire-and-forget: close it with `exit` or Ctrl+Shift+W.
+ *                     `profile` reports whether the pwsh 7 profile has the two
+ *                     tunings (folder tinting, Ctrl+D binding); `profile-fix`
+ *                     appends the missing ones, and a startup warning fires
+ *                     while any is missing.
  *
  * Config: ~/.pi/agent/powershell-mini.json, read on every call.
  */
-import { getPowerShellConfig, isPowerShellToolResult, isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { execFile } from "node:child_process";
+import {
+	getPowerShellConfig,
+	isPowerShellToolResult,
+	isToolCallEventType,
+	type ExtensionAPI,
+	type ExtensionCommandContext,
+	type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 // ── Tunables ────────────────────────────────────────────────────────────
 const AGENT_DIR = join(homedir(), ".pi", "agent");
@@ -43,8 +60,71 @@ const STATUS_NOTE = "Command timed out after";
  */
 const STATUS_KEY = "a-pwsh";
 const STATUS_TEXT = "🟦 pwsh";
+const TERM_SHORTCUT = "ctrl+alt+t";
 /** Bumped when the probe's output shape changes; older caches are re-probed once. */
-const PREFLIGHT_VERSION = 2;
+const PREFLIGHT_VERSION = 3;
+
+/** One-token subcommands. Values are picked from a list, never typed as a second token. */
+const SUBCOMMANDS = [
+	{ value: "status", label: "status", description: "Current settings and preflight" },
+	{ value: "term", label: "term", description: "PowerShell pane next to pi at the session cwd (ctrl+alt+t)" },
+	{ value: "profile", label: "profile", description: "PowerShell profile paths and PS 7 tunings" },
+	{ value: "profile-fix", label: "profile-fix", description: "Append the missing tunings to the profile" },
+	{ value: "format", label: "format", description: "Error-block rendering: clean, compact or native" },
+	{ value: "timeout", label: "timeout", description: "Default timeout injected when the model omits one" },
+	{ value: "swap", label: "swap", description: "Replace the bash tool with the powershell tool" },
+	{ value: "culture", label: "culture", description: "CurrentUICulture for pwsh's own messages" },
+	{ value: "preflight", label: "preflight", description: "Re-probe pwsh 7 and Microsoft.Coreutils now" },
+];
+
+const USAGE = [
+	"usage: /psmini <subcommand>",
+	"  status       — current settings and preflight",
+	"  term         — PowerShell pane next to pi at the session cwd (ctrl+alt+t)",
+	"  profile      — PowerShell profile paths and PS 7 tunings",
+	"  profile-fix  — append missing tunings to the profile",
+	"  format       — error-block rendering (pick from a list)",
+	"  timeout      — default injected timeout (typed value, 0 = off)",
+	"  swap         — bash → powershell tool replacement (pick from a list)",
+	"  culture      — pwsh message culture (typed value, e.g. en-US)",
+	"  preflight    — re-probe pwsh 7 and Microsoft.Coreutils",
+].join("\n");
+
+interface ProfileTuning {
+	label: string;
+	/** true when any non-comment line of a profile file already sets this */
+	detect: (lines: string[]) => boolean;
+	/** appended verbatim by /psmini profile-fix */
+	block: string;
+}
+
+const PROFILE_TUNINGS: ProfileTuning[] = [
+	{
+		label: "folder tinting",
+		detect: (lines) => lines.some((line) => /\$PSStyle\s*\.\s*FileInfo\s*\.\s*Directory\s*=/i.test(line)),
+		block: [
+			"# pi-powershell-mini: PS 7 draws folders with a block ANSI-blue background; use foreground blue instead",
+			"$PSStyle.FileInfo.Directory = $PSStyle.Foreground.Blue",
+		].join("\n"),
+	},
+	{
+		label: "Ctrl+D binding",
+		detect: (lines) => lines.some((line) => /ctrl\s*\+\s*d/i.test(line) && /DeleteCharOrExit/i.test(line)),
+		block: [
+			"# pi-powershell-mini: Ctrl+D exits on an empty line (unbound in PSReadLine's Windows edit mode)",
+			"Set-PSReadLineKeyHandler -Chord Ctrl+d -Function DeleteCharOrExit",
+		].join("\n"),
+	},
+];
+
+/** Profile lines without blanks and comment-only lines, so a commented-out tuning does not count. */
+function codeLines(text: string): string[] {
+	return text
+		.replace(/\r\n/g, "\n")
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line !== "" && !line.startsWith("#"));
+}
 
 type Format = "clean" | "compact" | "native";
 
@@ -58,6 +138,9 @@ interface Preflight {
 	major: number;
 	/** what proved coreutils is installed (ls.exe, else the registry InstallLocation), null if missing */
 	coreutils: string | null;
+	/** resolved pwsh 7 profiles: CurrentUserAllHosts and CurrentUserCurrentHost (paths only; the files may not exist) */
+	allHostsProfile?: string;
+	currentHostProfile?: string;
 }
 
 interface PsMiniConfig {
@@ -257,6 +340,82 @@ function isStatusOnly(text: string): boolean {
 	return residual === "" || residual === "(no output)";
 }
 
+// ── External terminal ───────────────────────────────────────────────────
+interface LaunchResult {
+	ok: boolean;
+	message: string;
+}
+
+/**
+ * Fire-and-forget launch: the child outlives pi. A launcher that neither errors
+ * nor reports exit within 2 s is assumed to have started (wt.exe hands off to
+ * the already-running terminal and returns at once). `windowsHide` must stay
+ * off for the new-window fallback — it would hide the very window we open.
+ */
+function spawnDetached(
+	command: string,
+	args: string[],
+	options: { cwd?: string; hide?: boolean } = {},
+): Promise<LaunchResult> {
+	return new Promise((resolve) => {
+		const child = spawn(command, args, {
+			cwd: options.cwd,
+			detached: true,
+			stdio: "ignore",
+			windowsHide: options.hide ?? false,
+		});
+		let settled = false;
+		const finish = (result: LaunchResult) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			resolve(result);
+		};
+		const timer = setTimeout(() => finish({ ok: true, message: "" }), 2_000);
+		child.on("error", (error) => finish({ ok: false, message: error.message }));
+		child.on("close", () => finish({ ok: true, message: "" }));
+		child.unref();
+	});
+}
+
+/** `wt.exe` is a WindowsApps execution alias; spawn it by full path when present. */
+function wtPath(): string {
+	const localAppData = process.env.LOCALAPPDATA;
+	const alias = localAppData ? join(localAppData, "Microsoft", "WindowsApps", "wt.exe") : undefined;
+	return alias && existsSync(alias) ? alias : "wt.exe";
+}
+
+/**
+ * Inside Windows Terminal (WT_SESSION set) → vertical split (panes side-by-side)
+ * of the active tab, so pi stays visible beside a PowerShell at the session cwd.
+ * `-w 0` targets the most recently used window: a detached wt.exe without it
+ * would open a new window instead of splitting the one running pi.
+ * Anywhere else → a new console window running PowerShell at the same directory.
+ * The shell is the resolved pwsh (no `-NoProfile`, so the pane behaves like a
+ * normal interactive shell: prompt, aliases, PSReadLine).
+ */
+async function openPowerShellTerminal(cwd: string): Promise<LaunchResult> {
+	if (process.platform !== "win32") return { ok: false, message: "Windows only" };
+	const { shell } = getPowerShellConfig();
+
+	if (process.env.WT_SESSION) {
+		const launch = await spawnDetached(wtPath(), ["-w", "0", "split-pane", "-V", "-d", cwd, shell], { hide: true });
+		return launch.ok
+			? { ok: true, message: `pwsh pane at ${cwd}` }
+			: { ok: false, message: `could not split a pane: ${launch.message}` };
+	}
+
+	const launch = await spawnDetached(shell, [], { cwd });
+	return launch.ok
+		? { ok: true, message: `pwsh window at ${cwd}` }
+		: { ok: false, message: `could not open a window: ${launch.message}` };
+}
+
+async function notifyTerminal(ctx: ExtensionContext): Promise<void> {
+	const result = await openPowerShellTerminal(ctx.cwd);
+	ctx.ui.notify(`pi-powershell-mini: ${result.message}`, result.ok ? "info" : "warning");
+}
+
 // ── Child processes ─────────────────────────────────────────────────────
 function runCommand(command: string, args: string[], timeoutMs: number): Promise<{ code: number; out: string }> {
 	return new Promise((resolve) => {
@@ -293,10 +452,10 @@ async function preflightNow(culture: string): Promise<Preflight> {
 		// PATH (where Get-Command would report a false "missing"). PATH second.
 		"$k = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'",
 		"$r = (Get-ItemProperty $k -ErrorAction Ignore | Where-Object { $_.DisplayName -like '*coreutils*' } | Select-Object -First 1).InstallLocation",
-		'"$($PSVersionTable.PSVersion.Major)|$((Get-Command ls.exe -ErrorAction Ignore).Source)|$((Get-Command grep.exe -ErrorAction Ignore).Source)|$r"',
+		'"$($PSVersionTable.PSVersion.Major)|$((Get-Command ls.exe -ErrorAction Ignore).Source)|$((Get-Command grep.exe -ErrorAction Ignore).Source)|$r|$($PROFILE.CurrentUserAllHosts)|$($PROFILE)"',
 	].join("\n");
 	const { out } = await runCommand(shell, [...args, probe], PROBE_TIMEOUT_MS);
-	const [major, ls, grep, registry] = out.trim().split("|");
+	const [major, ls, grep, registry, allHosts, currentHost] = out.trim().split("|");
 	// Both ls.exe and grep.exe must come from a coreutils directory: a stray ls.exe
 	// (git, MSYS) is not the package we want the model to reach for.
 	const onPath = [ls, grep].every((path) => !!path && path.toLowerCase().includes("coreutils")) ? ls! : null;
@@ -306,6 +465,8 @@ async function preflightNow(culture: string): Promise<Preflight> {
 		shell,
 		major: Number(major) || 0,
 		coreutils: onPath ?? (registry?.trim() || null),
+		allHostsProfile: allHosts?.trim() || undefined,
+		currentHostProfile: currentHost?.trim() || undefined,
 	};
 }
 
@@ -337,6 +498,72 @@ function ageLabel(at: number): string {
 	if (minutes < 1) return "just now";
 	if (minutes < 120) return `${minutes} min ago`;
 	return `${Math.round(minutes / 60)} h ago`;
+}
+
+// ── Profile tunings ─────────────────────────────────────────────────────
+interface ProfilePaths {
+	allHosts?: string;
+	currentHost?: string;
+}
+
+/** Live probe: ask pwsh where its profiles live (never guess a Documents path). */
+async function resolveProfiles(culture: string): Promise<ProfilePaths> {
+	const { shell, args } = getPowerShellConfig();
+	const probe = [preambleLine(culture), '"$($PROFILE.CurrentUserAllHosts)|$($PROFILE)"'].join("\n");
+	const { out } = await runCommand(shell, [...args, probe], PROBE_TIMEOUT_MS);
+	const [allHosts, currentHost] = out.trim().split("|");
+	return { allHosts: allHosts?.trim() || undefined, currentHost: currentHost?.trim() || undefined };
+}
+
+async function readProfile(path: string | undefined): Promise<string> {
+	if (!path) return "";
+	try {
+		return await readFile(path, "utf8");
+	} catch {
+		return "";
+	}
+}
+
+/** Tunings absent from every profile file that exists. */
+async function missingTunings(paths: ProfilePaths): Promise<ProfileTuning[]> {
+	const texts = await Promise.all([readProfile(paths.allHosts), readProfile(paths.currentHost)]);
+	const lines = texts.flatMap(codeLines);
+	return PROFILE_TUNINGS.filter((tuning) => !tuning.detect(lines));
+}
+
+async function profileReport(paths: ProfilePaths): Promise<{ text: string; missing: ProfileTuning[] }> {
+	const missing = await missingTunings(paths);
+	const where = (path: string | undefined) =>
+		path ? `${path} ${existsSync(path) ? "(exists)" : "(missing)"}` : "(not resolved)";
+	const text = [
+		`all hosts:    ${where(paths.allHosts)}`,
+		`current host: ${where(paths.currentHost)}`,
+		...PROFILE_TUNINGS.map((tuning) => `${tuning.label}: ${missing.includes(tuning) ? "missing" : "ok"}`),
+		missing.length > 0 ? "fix: /psmini profile-fix" : "",
+	]
+		.filter((line) => line !== "")
+		.join("\n");
+	return { text, missing };
+}
+
+/** Append only the missing tunings to $PROFILE.CurrentUserAllHosts; existing lines are never rewritten. */
+async function applyProfileFix(paths: ProfilePaths): Promise<string> {
+	if (!paths.allHosts) return "could not resolve $PROFILE.CurrentUserAllHosts";
+	const missing = await missingTunings(paths);
+	if (missing.length === 0) return `nothing to do — both tunings are already in the profile\n${paths.allHosts}`;
+	const existing = await readProfile(paths.allHosts);
+	const sep = existing === "" ? "" : existing.endsWith("\n") ? "\n" : "\n\n";
+	const appended = `${sep}${missing.map((tuning) => tuning.block).join("\n\n")}\n`;
+	await mkdir(dirname(paths.allHosts), { recursive: true });
+	await writeFile(paths.allHosts, `${existing}${appended}`, "utf8");
+	return `appended ${missing.map((tuning) => tuning.label).join(", ")} to ${paths.allHosts}`;
+}
+
+/** Notify in TUI/RPC; in print mode ui.notify is a no-op, so fall back to stdout/stderr. */
+function emit(ctx: ExtensionCommandContext, message: string, type: "info" | "warning" | "error" = "info"): void {
+	if (ctx.hasUI) ctx.ui.notify(message, type);
+	else if (type === "error") console.error(message);
+	else console.log(message);
 }
 
 // ── Extension ───────────────────────────────────────────────────────────
@@ -375,6 +602,14 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setStatus(STATUS_KEY, statusTextFor(preflight, pi.getActiveTools()));
 		const problems = problemsOf(preflight);
 		if (problems.length > 0) ctx.ui.notify(`pi-powershell-mini: ${problems.join(" · ")}`, "warning");
+
+		const report = await profileReport({ allHosts: preflight.allHostsProfile, currentHost: preflight.currentHostProfile });
+		if (report.missing.length > 0) {
+			ctx.ui.notify(
+				`pi-powershell-mini: PowerShell profile is missing ${report.missing.map((tuning) => tuning.label).join(", ")} → /psmini profile-fix`,
+				"warning",
+			);
+		}
 	});
 
 	pi.on("tool_call", async (event) => {
@@ -440,71 +675,121 @@ export default function (pi: ExtensionAPI) {
 		return { content, structuredContent: event.structuredContent };
 	});
 
+	if (process.platform === "win32") {
+		pi.registerShortcut(TERM_SHORTCUT, {
+			description: "Open a PowerShell pane at the current directory",
+			handler: notifyTerminal,
+		});
+	}
+
 	pi.registerCommand("psmini", {
-		description: "Show or change pi-powershell-mini settings",
-		getArgumentCompletions: (prefix) => {
-			const words = ["format", "timeout", "swap", "culture", "preflight"];
-			const hits = words.filter((word) => word.startsWith(prefix));
-			return hits.length > 0 ? hits.map((word) => ({ value: word, label: word })) : null;
+		description: "PowerShell ergonomics (status, term, profile, profile-fix, format, timeout, swap, culture, preflight)",
+		getArgumentCompletions: (argumentText) => {
+			const text = argumentText.trimStart().toLowerCase();
+			// One token only: value choices are picked from a list, never typed, so
+			// nothing is offered after the subcommand name.
+			if (text.includes(" ")) return null;
+			const matches = SUBCOMMANDS.filter((subcommand) => subcommand.value.startsWith(text));
+			return matches.length > 0 ? matches : SUBCOMMANDS;
 		},
 		handler: async (args, ctx) => {
-			const [key, value] = args.trim().split(/\s+/);
+			const [sub, extra] = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
 			const config = await readConfig();
 
-			if (!key) {
-				const preflight = config.preflight;
-				const lines = [
-					`format: ${formatOf(config)} · timeout: ${timeoutSecondsOf(config) || "off"}${timeoutSecondsOf(config) ? " s (injected when omitted)" : ""} · swap: ${config.swapTools ?? DEFAULTS.swapTools ? "on" : "off"} · rescue: ${config.parseRescue ?? DEFAULTS.parseRescue ? "on" : "off"} · culture: ${cultureOf(config)}`,
-					preflight
-						? `preflight: pwsh ${preflight.major || "?"} · coreutils ${preflight.coreutils ? "ok" : "missing"} (${ageLabel(preflight.at)})`
-						: "preflight: not run yet",
-				];
-				const problems = preflight ? problemsOf(preflight) : [];
-				ctx.ui.notify(lines.join("\n"), problems.length > 0 ? "warning" : "info");
+			if (!sub) {
+				emit(ctx, USAGE, "info");
+				return;
+			}
+			if (extra !== undefined) {
+				emit(ctx, `unexpected argument "${extra}" — value subcommands open a picker\n${USAGE}`, "error");
 				return;
 			}
 
-			switch (key) {
+			switch (sub) {
+				case "status": {
+					const preflight = config.preflight;
+					const lines = [
+						`format: ${formatOf(config)} · timeout: ${timeoutSecondsOf(config) || "off"}${timeoutSecondsOf(config) ? " s (injected when omitted)" : ""} · swap: ${config.swapTools ?? DEFAULTS.swapTools ? "on" : "off"} · rescue: ${config.parseRescue ?? DEFAULTS.parseRescue ? "on" : "off"} · culture: ${cultureOf(config)}`,
+						preflight
+							? `preflight: pwsh ${preflight.major || "?"} · coreutils ${preflight.coreutils ? "ok" : "missing"} (${ageLabel(preflight.at)})`
+							: "preflight: not run yet",
+					];
+					const problems = preflight ? problemsOf(preflight) : [];
+					emit(ctx, lines.join("\n"), problems.length > 0 ? "warning" : "info");
+					return;
+				}
+				case "term": {
+					await notifyTerminal(ctx);
+					return;
+				}
+				case "profile": {
+					const paths = await resolveProfiles(cultureOf(config));
+					const report = await profileReport(paths);
+					emit(ctx, `PowerShell profile\n${report.text}`, report.missing.length > 0 ? "warning" : "info");
+					return;
+				}
+				case "profile-fix": {
+					const paths = await resolveProfiles(cultureOf(config));
+					emit(ctx, await applyProfileFix(paths), "info");
+					return;
+				}
 				case "format": {
-					if (value !== "clean" && value !== "compact" && value !== "native") {
-						ctx.ui.notify(`format: ${formatOf(config)} (usage: /psmini format clean|compact|native)`, "info");
+					if (!ctx.hasUI) {
+						emit(ctx, `format: ${formatOf(config)} (clean|compact|native; set format in the config file without a UI)`, "info");
 						return;
 					}
-					await writeConfig({ format: value });
-					ctx.ui.notify(`format set to ${value}`, "info");
+					const choice = await ctx.ui.select(`Error-block format (now: ${formatOf(config)})`, ["clean", "compact", "native"]);
+					if (!choice) return;
+					await writeConfig({ format: choice as Format });
+					emit(ctx, `format set to ${choice}`, "info");
 					return;
 				}
 				case "timeout": {
-					if (value === "off" || value === "0") {
-						await writeConfig({ timeoutSeconds: 0 });
-						ctx.ui.notify("default timeout injection disabled", "warning");
+					if (!ctx.hasUI) {
+						emit(ctx, `timeout: ${timeoutSecondsOf(config) || "off"} (set timeoutSeconds in the config file without a UI)`, "info");
 						return;
 					}
-					const seconds = Number(value);
+					const typed = (await ctx.ui.input("Default timeout in seconds (0 = off)", String(timeoutSecondsOf(config) || "off")))?.trim();
+					if (!typed) return;
+					if (typed === "off" || typed === "0") {
+						await writeConfig({ timeoutSeconds: 0 });
+						emit(ctx, "default timeout injection disabled", "warning");
+						return;
+					}
+					const seconds = Number(typed);
 					if (!Number.isFinite(seconds) || seconds <= 0) {
-						ctx.ui.notify(`timeout: ${timeoutSecondsOf(config) || "off"} (usage: /psmini timeout 120|off)`, "info");
+						emit(ctx, `"${typed}" is not a positive number of seconds`, "error");
 						return;
 					}
 					await writeConfig({ timeoutSeconds: Math.floor(seconds) });
-					ctx.ui.notify(`default timeout set to ${Math.floor(seconds)} s`, "info");
+					emit(ctx, `default timeout set to ${Math.floor(seconds)} s`, "info");
 					return;
 				}
 				case "swap": {
-					if (value !== "on" && value !== "off") {
-						ctx.ui.notify(`swap: ${config.swapTools ?? DEFAULTS.swapTools ? "on" : "off"} (usage: /psmini swap on|off)`, "info");
+					const now = config.swapTools ?? DEFAULTS.swapTools;
+					if (!ctx.hasUI) {
+						emit(ctx, `swap: ${now ? "on" : "off"} (set swapTools in the config file without a UI)`, "info");
 						return;
 					}
-					await writeConfig({ swapTools: value === "on" });
-					ctx.ui.notify(`tool swap ${value} (applies at next session start)`, "info");
+					const choice = await ctx.ui.select(`Replace the bash tool with powershell (now: ${now ? "on" : "off"})`, ["on", "off"]);
+					if (!choice) return;
+					await writeConfig({ swapTools: choice === "on" });
+					emit(ctx, `tool swap ${choice} (applies at next session start)`, "info");
 					return;
 				}
 				case "culture": {
-					if (!value || !CULTURE_RE.test(value)) {
-						ctx.ui.notify(`culture: ${cultureOf(config)} (usage: /psmini culture en-US)`, "info");
+					if (!ctx.hasUI) {
+						emit(ctx, `culture: ${cultureOf(config)} (set culture in the config file without a UI)`, "info");
 						return;
 					}
-					await writeConfig({ culture: value });
-					ctx.ui.notify(`culture set to ${value}`, "info");
+					const typed = (await ctx.ui.input("pwsh message culture (BCP-47)", cultureOf(config)))?.trim();
+					if (!typed) return;
+					if (!CULTURE_RE.test(typed)) {
+						emit(ctx, `"${typed}" is not a BCP-47 tag like en-US`, "error");
+						return;
+					}
+					await writeConfig({ culture: typed });
+					emit(ctx, `culture set to ${typed}`, "info");
 					return;
 				}
 				case "preflight": {
@@ -513,14 +798,15 @@ export default function (pi: ExtensionAPI) {
 					// A re-probe can flip good mode either way, so refresh the footer too.
 					ctx.ui.setStatus(STATUS_KEY, statusTextFor(preflight, pi.getActiveTools()));
 					const problems = problemsOf(preflight);
-					ctx.ui.notify(
+					emit(
+						ctx,
 						`pwsh ${preflight.major || "?"} at ${preflight.shell} · coreutils ${preflight.coreutils ? "ok" : "missing"}${problems.length > 0 ? `\n${problems.join("\n")}` : ""}`,
 						problems.length > 0 ? "warning" : "info",
 					);
 					return;
 				}
 				default:
-					ctx.ui.notify(`unknown option "${key}" (format, timeout, swap, culture, preflight)`, "error");
+					emit(ctx, `Unknown subcommand "${sub}"\n${USAGE}`, "error");
 			}
 		},
 	});
