@@ -1,11 +1,12 @@
 # pi-powershell-mini
 
-Minimal PowerShell ergonomics for the [pi coding agent](https://pi.dev) on Windows. Four fixes for the built-in `powershell` tool plus a one-command quick terminal — no tool replacement, no runtime dependencies.
+Minimal PowerShell ergonomics for the [pi coding agent](https://pi.dev) on Windows. Four fixes for the built-in `powershell` tool, one fix for path completion in the input editor, plus a one-command quick terminal — no tool replacement, no runtime dependencies.
 
 ```
 session_start  swap bash → powershell, probe pwsh 7 + Microsoft.Coreutils (cached 24 h),
                show the "🟦 pwsh" footer status while all of that is good,
                warn when the pwsh 7 profile lacks the two tunings
+session_start  drive-letter path completion: C:/…, D:/…, S:/… complete on Tab
 tool_call      English messages, no ANSI, default timeout when the model omits one
 tool_result    strip escapes, fix line numbers, optional compaction, timeout note, parse rescue
 
@@ -152,6 +153,31 @@ Two PS 7 annoyances live in the user's PowerShell profile, and their path is not
 
 Why Ctrl+D needs a binding at all: in PSReadLine's default **Windows** edit mode `Ctrl+d` is unbound, so it inserts the raw U+0004 character (the `^D` you see). `DeleteCharOrExit` is only bound to it in Emacs edit mode; the profile line restores the Unix behaviour (exit on an empty line, delete the char at the cursor otherwise).
 
+## Drive-letter path completion (Windows)
+
+On Windows the built-in autocomplete provider cannot handle drive-letter paths: `D:/Temp`, `C:/` and `S:/` all complete to nothing. It only understands relative paths, `~/…` and `/…` — and `/…` resolves against the *current* drive, so `/Temp` "works" (completes to `/Temp/`) only for the drive the session runs on. The cause is the absolute-path check in the provider: it starts with neither `~` nor `/`, so the token is treated as cwd-relative, the directory read fails, and the suggestion list comes back empty.
+
+`extensions/powershell-mini/drive-autocomplete.ts` stacks a wrapper on top of the built-in provider (via `ctx.ui.addAutocompleteProvider` at session start) and serves suggestions for drive-letter tokens only. Everything else — relative paths, `~/…`, `/…`, `@`-attachments, slash commands — delegates to the built-in provider unchanged. The wrapper only intercepts what the built-in cannot do, in the same shape:
+
+| token | result |
+|---|---|
+| `C:` | single completion `C:/` (auto-applied on Tab) |
+| `D:/` | the drive root (`D:/Backups/`, `D:/Temp/`, …), directories first |
+| `D:/Temp` | the matching directory itself (`D:/Temp/`) |
+| `D:/Temp/` | the contents of `D:/Temp` |
+| `D:/Temp/sub` | items inside `D:/Temp` matching `sub` |
+| `"D:/Temp` | quoted prefix — same behavior, values stay quoted |
+| `(D:/Temp` | wrapper preserved — completions keep the `(` |
+
+Details:
+
+- **Tab-only.** The editor rejects `/` as a trigger character and `:` cannot match the trigger pattern, so there is no natural auto-trigger for drive paths — Tab works exactly like relative paths, which also rely on Tab.
+- **Forward slashes in values**, matching the built-in display convention (`/Temp/`). The typed drive-letter case is preserved (`d:/temp` completes to `d:/Temp/`).
+- **Quoted values** when the completion contains whitespace or CJK punctuation (e.g. `"D:/Temp/Test Rotation/"`).
+- **`@`-attachments are not fixed.** The fuzzy fd-based completion path has the same drive-letter gap, but it was left out of scope — a plain path is the common case, and the attachment form (`@D:/…`) is not load-bearing today.
+- **A missing drive or directory completes to nothing** (no error), same as the built-in for a missing directory.
+- **No drive menu.** Bare `C:` completes to `C:/`; picking another drive means typing its letter, not listing the available drives.
+
 ## Install
 
 ```bash
@@ -168,3 +194,4 @@ Once installed, `"defaultTools": ["-bash", "+powershell"]` in `settings.json` is
 - Wrong by design for commands that print their own `N |` blocks, and for output that pi truncated (a block cut in half loses its header, so the guard skips it).
 - Number correction assumes one injected preamble line; if pi ever changes its own prefix, `PI_PREAMBLE_LINES` needs updating.
 - Inert on non-Windows.
+- Drive-letter completion is Tab-only (see above); the fuzzy `@`-attachment path still cannot complete drive-letter paths.

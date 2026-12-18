@@ -1,13 +1,16 @@
 /**
  * pi-powershell-mini — minimal PowerShell ergonomics for the pi coding agent.
  *
- * Four fixes for the built-in `powershell` tool, no tool replacement:
+ * Four fixes for the built-in `powershell` tool, no tool replacement, plus
+ * one fix for the input editor (drive-letter path completion):
  *
  *   session_start — swap `bash` for the built-in `powershell` tool (unless the
  *                   user explicitly picked tools), then probe the machine for
  *                   PowerShell 7 and Microsoft.Coreutils and warn with a winget
  *                   hint when either is missing. Result cached for 24 h. When
  *                   everything is in place, add the `🟦 pwsh` footer status.
+ *   session_start — register an autocomplete wrapper (see drive-autocomplete.ts)
+ *                   so Windows drive-letter paths (`C:/…`, `D:/…`) complete on Tab.
  *   tool_call     — prepend a one-line preamble (English messages, no ANSI) and
  *                   apply the configured default timeout when the model omits
  *                   one, remembering that the value was injected.
@@ -38,6 +41,7 @@ import {
 	type ExtensionCommandContext,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { createDriveAutocompleteProvider } from "./drive-autocomplete";
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -573,6 +577,9 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (process.platform !== "win32") return;
+		// Drive-letter path completion — the built-in provider cannot handle C:/… tokens.
+		ctx.ui.addAutocompleteProvider(createDriveAutocompleteProvider);
+
 		injected.clear();
 		const config = await readConfig();
 

@@ -1,6 +1,6 @@
 {
 	"name": "pi-powershell-mini",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Pi extension: clean, English, bounded PowerShell tool output on Windows",
 	"keywords": ["pi-package"],
 	"license": "MIT",

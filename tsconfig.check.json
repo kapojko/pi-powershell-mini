@@ -8,5 +8,8 @@
 		"skipLibCheck": true,
 		"types": ["node"]
 	},
-	"files": ["extensions/powershell-mini/index.ts"]
+	"files": [
+		"extensions/powershell-mini/index.ts",
+		"extensions/powershell-mini/drive-autocomplete.ts"
+	]
 }
